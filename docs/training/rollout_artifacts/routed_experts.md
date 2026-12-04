@@ -16,7 +16,7 @@ Startup fails with a `ValueError` unless:
 - the runner is `generate` and the model is **MoE**;
 - **prefix caching is enabled** (the default). `--no-enable-prefix-caching` fails; the old v0.21 advice to disable it is wrong.
 
-Rejected at startup: adaptive speculative verification, PP > 1, DCP > 1, and PCP > 1 combined with sequence-parallel MoE. Regular speculative decoding and PCP work.
+Startup rejects adaptive speculative verification, PP > 1, and PCP > 1 combined with sequence-parallel MoE. Regular speculative decoding, PCP, and DCP can be enabled with routed-expert output.
 
 KV connectors are not rejected, including the prefill/decode ones (`NixlConnector`, `MoRIIOConnector`, `MooncakeConnector`, ...). In a prefill/decode deployment, however, the decode engine holds no rows for the KV the prefill engine computed. It accepts that KV only up to `routed_experts_prompt_start` and computes the rest of the prompt again, so the output is correct but the prefill work past that position is lost.
 

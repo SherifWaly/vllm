@@ -1324,11 +1324,6 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        if self.parallel_config.decode_context_parallel_size > 1:
-            raise ValueError(
-                "--enable-return-routed-experts is incompatible with "
-                "decode context parallelism (DCP > 1)."
-            )
         if (
             self.parallel_config.prefill_context_parallel_size > 1
             and self.parallel_config.use_sequence_parallel_moe
