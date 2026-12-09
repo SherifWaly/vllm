@@ -2217,7 +2217,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 and resume_idx < len(blocks)
                 and not blocks[resume_idx].is_null
             ):
-                # Hold one common-boundary state; `_remove_blocks_in_range`
+                # Hold one decode checkpoint; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
         super().remove_skipped_blocks(
@@ -2672,10 +2672,11 @@ class MambaManager(SingleTypeKVCacheManager):
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
-        boundary = round_down(processed_tokens, self.scheduler_block_size)
-        idx = boundary // self.block_size - 1
+        """Index of the latest reusable native checkpoint."""
+        # Fine decode caching also keys attention at native Mamba boundaries.
+        if not self.decode_match_unit:
+            processed_tokens = round_down(processed_tokens, self.scheduler_block_size)
+        idx = processed_tokens // self.block_size - 1
         # A prompt that ends on a block boundary leaves its state there, past
         # the replay boundary, so it counts as the first decode boundary.
         if idx < (num_prompt_tokens - 1) // self.block_size:

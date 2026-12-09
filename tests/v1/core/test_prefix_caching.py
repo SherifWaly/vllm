@@ -6935,6 +6935,28 @@ def test_decode_match_states_key_attention_at_mamba_block_boundary():
     assert _all_blocks_free(manager)
 
 
+@pytest.mark.parametrize("decode_match_unit,expected", [(0, 64), (16, 112)])
+def test_decode_match_states_key_native_dcp_checkpoint(decode_match_unit, expected):
+    """The native Mamba checkpoint is usable inside an attention block in DCP."""
+    config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=16,
+        scheduler_block_size=64,
+        dcp_world_size=4,
+        retention_interval=0,
+        decode_match_holds=(decode_match_unit, int(decode_match_unit > 0)),
+    )
+    req, _ = _decode(manager, 75)
+    manager.free(req)
+
+    follow_up = make_request("1", list(req.all_token_ids) + [7] * 20, 16, sha256)
+    assert manager.get_computed_blocks(follow_up)[1] == expected
+    assert _all_blocks_free(manager)
+
+
 def test_decode_match_states_key_attention_at_prompt_end_mamba_block_boundary():
     """A prompt that ends on a Mamba block boundary inside a larger attention
     block, with a decode that crosses no later boundary: the follow-up turn
