@@ -23,8 +23,12 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.attention.backends.utils import (
+    get_dcp_local_seq_lens,
+    split_prefill_chunks,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
 
 
@@ -95,6 +99,170 @@ def gathered_prefill_shards(
         f"PCP+DCP prefill got an empty context: {shard_rows.tolist()}"
     )
     return row_bounds, shard_rows
+
+
+@dataclass(slots=True)
+class PrefillWorkspacePlan:
+    """Chunked prefill workspace layout shared by sparse MLA backends."""
+
+    @dataclass(slots=True)
+    class Chunk:
+        start: int
+        end: int
+        tokens_slice: slice
+        tot_seqlen: int
+        cu_seq_lens: torch.Tensor | None = None
+
+    request_ids: torch.Tensor
+    workspace_starts: torch.Tensor
+    row_bounds: np.ndarray
+    chunks: list[Chunk]
+
+
+def build_prefill_workspace_plan(
+    common_attn_metadata: CommonAttentionMetadata,
+    *,
+    num_decodes: int,
+    max_buffer_rows: int,
+    device: torch.device,
+    pcp_dcp_kv_gather: bool,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
+    include_cu_seq_lens: bool = False,
+) -> PrefillWorkspacePlan:
+    """Chunk prefill entries to fit in the sparse MLA prefill workspace."""
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens_cpu is not None
+    query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+    num_tokens = common_attn_metadata.num_actual_tokens
+
+    if pcp_dcp_kv_gather:
+        row_req_idx, shard_rows = pcp_shard_rows(
+            common_attn_metadata, dcp_world_size, cp_kv_cache_interleave_size
+        )
+        row_bounds, rows_per_rank = gathered_prefill_shards(
+            row_req_idx[num_decodes:], shard_rows[num_decodes:]
+        )
+        workspace_rows = torch.from_numpy(rows_per_rank.astype(np.int32))
+        max_buffer_rows //= dcp_world_size
+    else:
+        workspace_rows = seq_lens_cpu[num_decodes:]
+        row_bounds = np.arange(len(workspace_rows) + 1)
+
+    num_entries = len(workspace_rows)
+    pin_memory = is_pin_memory_available() and device.type != "cpu"
+    request_ids_cpu = torch.full(
+        (num_tokens,), -1, dtype=torch.int32, pin_memory=pin_memory
+    )
+    for req_idx in range(num_entries):
+        req_query_start = int(
+            query_start_loc_cpu[num_decodes + int(row_bounds[req_idx])].item()
+        )
+        req_query_end = int(
+            query_start_loc_cpu[num_decodes + int(row_bounds[req_idx + 1])].item()
+        )
+        request_ids_cpu[req_query_start:req_query_end] = req_idx
+    request_ids = request_ids_cpu.to(device, non_blocking=True)
+
+    chunk_bounds = split_prefill_chunks(workspace_rows, max_buffer_rows)
+    workspace_starts_cpu = torch.empty(
+        num_entries, dtype=torch.int32, pin_memory=pin_memory
+    )
+    cu_seq_lens_cpu = (
+        torch.empty(
+            num_entries + len(chunk_bounds), dtype=torch.int32, pin_memory=pin_memory
+        )
+        if include_cu_seq_lens
+        else None
+    )
+    workspace_starts = torch.empty(num_entries, dtype=torch.int32, device=device)
+    cu_seq_lens = (
+        torch.empty(num_entries + len(chunk_bounds), dtype=torch.int32, device=device)
+        if include_cu_seq_lens
+        else None
+    )
+
+    chunks: list[PrefillWorkspacePlan.Chunk] = []
+    cu_pos = 0
+    for chunk_start, chunk_end in chunk_bounds:
+        chunk_rows = workspace_rows[chunk_start:chunk_end]
+        chunk_len = chunk_end - chunk_start
+        chunk_cu_seq_lens: torch.Tensor | None = None
+        if cu_seq_lens_cpu is not None and cu_seq_lens is not None:
+            cu_seq_lens_cpu[cu_pos] = 0
+            torch.cumsum(
+                chunk_rows,
+                dim=0,
+                dtype=torch.int32,
+                out=cu_seq_lens_cpu[cu_pos + 1 : cu_pos + chunk_len + 1],
+            )
+            workspace_starts_cpu[chunk_start:chunk_end] = cu_seq_lens_cpu[
+                cu_pos : cu_pos + chunk_len
+            ]
+            chunk_tot_seqlen = int(cu_seq_lens_cpu[cu_pos + chunk_len].item())
+            chunk_cu_seq_lens = cu_seq_lens[cu_pos : cu_pos + chunk_len + 1]
+            cu_pos += chunk_len + 1
+        else:
+            workspace_starts_cpu[chunk_start] = 0
+            if chunk_len > 1:
+                torch.cumsum(
+                    chunk_rows[:-1],
+                    dim=0,
+                    dtype=torch.int32,
+                    out=workspace_starts_cpu[chunk_start + 1 : chunk_end],
+                )
+            chunk_tot_seqlen = int(chunk_rows.sum().item())
+
+        token_start = int(
+            query_start_loc_cpu[num_decodes + int(row_bounds[chunk_start])].item()
+        )
+        token_end = int(
+            query_start_loc_cpu[num_decodes + int(row_bounds[chunk_end])].item()
+        )
+        chunks.append(
+            PrefillWorkspacePlan.Chunk(
+                start=chunk_start,
+                end=chunk_end,
+                tokens_slice=slice(token_start, token_end),
+                tot_seqlen=chunk_tot_seqlen,
+                cu_seq_lens=chunk_cu_seq_lens,
+            )
+        )
+
+    workspace_starts.copy_(workspace_starts_cpu, non_blocking=True)
+    if cu_seq_lens is not None and cu_seq_lens_cpu is not None:
+        cu_seq_lens.copy_(cu_seq_lens_cpu, non_blocking=True)
+
+    return PrefillWorkspacePlan(
+        request_ids=request_ids,
+        workspace_starts=workspace_starts,
+        row_bounds=row_bounds,
+        chunks=chunks,
+    )
+
+
+def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
+    factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
+    assert factor is not None
+    return vllm_config.model_config.max_model_len * factor
+
+
+def gathered_dcp_query_heads(
+    num_heads: int,
+    pcp_world_size: int,
+    dcp_world_size: int,
+    tp_size: int,
+) -> int:
+    """Query head count seen by `forward_mqa` after DCP query gather.
+
+    Without PCP, `MLADCPManager` gathers query heads across the whole DCP
+    group (`num_heads * dcp_world_size`). Under PCP+DCP, each PCP rank already
+    holds all PCP-local heads and `MLAAttention._prepare_mqa_query` gathers
+    across TP only when `dcp_world_size > pcp_world_size`.
+    """
+    if pcp_world_size > 1 and dcp_world_size > 1:
+        return num_heads * tp_size if dcp_world_size > pcp_world_size else num_heads
+    return num_heads * dcp_world_size
 
 
 def align_blocks_to_rows(spec: AttentionSpec, rows: int = 1) -> AttentionSpec:

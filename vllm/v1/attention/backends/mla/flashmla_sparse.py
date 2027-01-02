@@ -37,17 +37,17 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.mla.sparse_utils import (
     align_blocks_to_rows,
+    build_prefill_workspace_plan,
     flat_kv_row_view,
-    gathered_prefill_shards,
+    gathered_dcp_query_heads,
+    get_prefill_workspace_size,
     neutralize_dcp_empty_rows_,
-    pcp_shard_rows,
     triton_convert_req_index_to_global_index,
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import (
     reshape_attn_output_for_spec_decode,
     reshape_query_for_spec_decode,
-    split_prefill_chunks,
 )
 from vllm.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
@@ -379,16 +379,6 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
     )
 
 
-def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
-    # Memory usage: factor * max_model_len * 576 * 2 bytes
-    #   Example: DeepSeek-V3.2 with max_model_len=163840 and the default factor ->
-    #            5 * 163840 * 576 * 2 = ~900 MB
-    # This fits nicely below the typical MoE workspace size of >2GB so this is "free"
-    factor = vllm_config.attention_config.sparse_mla_prefill_workspace_factor
-    assert factor is not None
-    return vllm_config.model_config.max_model_len * factor
-
-
 def _resolve_decode_rows(
     query_start_loc_cpu: torch.Tensor,
     num_reqs: int,
@@ -528,16 +518,14 @@ class FlashMLASparseMetadataBuilder(
         if parallel_config.decode_context_parallel_size > 1 and self.use_fp8_kv_cache:
             # The kernel sees the gathered query, so its head limit applies
             # after DCP all-gather.
-            if self.use_pcp:
-                gathered_num_heads = (
-                    self.num_heads * parallel_config.tensor_parallel_size
-                    if self.dcp_world_size > self.pcp_world_size
-                    else self.num_heads
-                )
-            else:
-                gathered_num_heads = (
-                    self.num_heads * parallel_config.decode_context_parallel_size
-                )
+            gathered_num_heads = gathered_dcp_query_heads(
+                self.num_heads,
+                self.pcp_world_size,
+                self.dcp_world_size
+                if self.use_pcp
+                else parallel_config.decode_context_parallel_size,
+                parallel_config.tensor_parallel_size,
+            )
             if gathered_num_heads > FP8_SPARSE_DECODE_MAX_HEADS:
                 raise NotImplementedError(
                     "DCP for FlashMLA sparse gathers "
@@ -602,119 +590,37 @@ class FlashMLASparseMetadataBuilder(
             num_prefill_tokens=num_prefill_tokens,
         )
 
-        # Extract prefill sequence lengths (context + query, not just query)
-        # Decode requests come first in the batch, prefill requests follow
-        prefill_request_id = None
-        prefill_workspace_starts = None
-        prefill_chunks = None
-
-        # For pure decode batches, prefill_request_id will be None
-        # For mixed batches, it will have -1 for decode and request_id for prefill
         if num_prefills > 0:
-            # Upper bound is exact for prefill rows (the `[num_decodes:]`
-            # slice below), so no D2H sync is needed.
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            assert seq_lens_cpu is not None
-            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
-
-            prefill_seq_lens_cpu = seq_lens_cpu[num_decodes:]
-            # Chunk prefill requests to fit within workspace size
-            max_prefill_buffer_size = get_prefill_workspace_size(self.vllm_config)
-            # Workspace rows per entry, and the prefill rows each entry covers.
-            workspace_rows = prefill_seq_lens_cpu
-            row_bounds = np.arange(num_prefills + 1)
+            plan = build_prefill_workspace_plan(
+                common_attn_metadata,
+                num_decodes=num_decodes,
+                max_buffer_rows=get_prefill_workspace_size(self.vllm_config),
+                device=self.device,
+                pcp_dcp_kv_gather=self.pcp_dcp_kv_gather,
+                dcp_world_size=self.dcp_world_size,
+                cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+            )
             prefill_block_table = common_attn_metadata.block_table_tensor[num_decodes:]
             prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:]
             if self.pcp_dcp_kv_gather:
-                row_req_idx, shard_rows = pcp_shard_rows(
-                    common_attn_metadata,
-                    self.dcp_world_size,
-                    self.cp_kv_cache_interleave_size,
-                )
-                row_bounds, rows_per_rank = gathered_prefill_shards(
-                    row_req_idx[num_decodes:], shard_rows[num_decodes:]
-                )
-                workspace_rows = torch.from_numpy(rows_per_rank.astype(np.int32))
-                max_prefill_buffer_size //= self.dcp_world_size
-                entry_rows = async_tensor_h2d(row_bounds[:-1], device=self.device)
+                entry_rows = async_tensor_h2d(plan.row_bounds[:-1], device=self.device)
                 prefill_block_table = prefill_block_table.index_select(0, entry_rows)
                 prefill_seq_lens = prefill_seq_lens.index_select(0, entry_rows)
-            num_entries = len(workspace_rows)
-
-            # Build prefill_request_id: -1 for decode, request index for
-            # prefill. This enables a single
-            # convert_logical_index_to_physical_index call for all tokens
-            prefill_request_id = torch.full(
-                (num_tokens,), -1, dtype=torch.int32, device=self.device
-            )
-            # Map prefill tokens to their request IDs (0, 1, 2, ...)
-            for req_idx in range(num_entries):
-                # Get query token range for this prefill request
-                req_query_start = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[req_idx])
-                ]
-                req_query_end = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[req_idx + 1])
-                ]
-                prefill_request_id[req_query_start:req_query_end] = req_idx
-
-            # will be adjusted by chunk loop
-            prefill_workspace_starts_cpu = torch.zeros(
-                num_entries, dtype=torch.int32, pin_memory=True
-            )
-            prefill_workspace_starts_cpu[1:] = torch.cumsum(workspace_rows[:-1], dim=0)
-            # populated by non-blocking copy after prefill_workspace_starts_cpu is
-            # updated by each chunk
-            prefill_workspace_starts = torch.empty(
-                num_entries, dtype=torch.int32, device=self.device
-            )
-
-            chunk_bounds = split_prefill_chunks(workspace_rows, max_prefill_buffer_size)
-
-            prefill_chunks = []
-            for chunk_start, chunk_end in chunk_bounds:
-                # Adjust workspace_starts in-place per chunk to be
-                # 0-indexed within each chunk
-                # Example: seq_lens=[10,15,20,5], chunks=[[0,2],[2,4]]
-                #   Initial: workspace_starts=[0,10,25,45]
-                #   After:   workspace_starts=[0,10,0,20]
-                #           (chunk 0 starts at 0, chunk 1 starts at 0)
-                offset = prefill_workspace_starts_cpu[chunk_start].item()
-                prefill_workspace_starts_cpu[chunk_start:chunk_end] -= offset
-
-                chunk_tot_seqlen = workspace_rows[chunk_start:chunk_end].sum()
-                token_start = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[chunk_start])
-                ].item()
-                token_end = query_start_loc_cpu[
-                    num_decodes + int(row_bounds[chunk_end])
-                ].item()
-                tokens_slice = slice(token_start, token_end)
-
-                # Create chunk view of gpu tensor
-                chunk_workspace_starts = prefill_workspace_starts[chunk_start:chunk_end]
-                chunk_block_table = prefill_block_table[chunk_start:chunk_end]
-                chunk_seq_lens = prefill_seq_lens[chunk_start:chunk_end]
-
-                prefill_chunks.append(
-                    FP8Meta.Prefill.Chunk(
-                        tokens_slice=tokens_slice,
-                        block_table=chunk_block_table,
-                        req_start_idx=chunk_start,
-                        workspace_starts=chunk_workspace_starts,
-                        chunk_tot_seqlen=chunk_tot_seqlen,
-                        seq_lens=chunk_seq_lens,
-                    )
-                )
-
-            prefill_workspace_starts.copy_(
-                prefill_workspace_starts_cpu, non_blocking=True
-            )
 
             fp8_metadata.prefill = FP8Meta.Prefill(
-                request_ids=prefill_request_id,
-                workspace_starts=prefill_workspace_starts,
-                chunks=prefill_chunks,
+                request_ids=plan.request_ids,
+                workspace_starts=plan.workspace_starts,
+                chunks=[
+                    FP8Meta.Prefill.Chunk(
+                        tokens_slice=c.tokens_slice,
+                        block_table=prefill_block_table[c.start : c.end],
+                        req_start_idx=c.start,
+                        workspace_starts=plan.workspace_starts[c.start : c.end],
+                        chunk_tot_seqlen=c.tot_seqlen,
+                        seq_lens=prefill_seq_lens[c.start : c.end],
+                    )
+                    for c in plan.chunks
+                ],
             )
 
         if active_num_decodes > 0:
@@ -944,9 +850,16 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 self.workspace_specs.append(
                     ((prefill_workspace_size, self.q_head_size), torch.bfloat16)
                 )
-            prefill_query_heads = num_heads
-            if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
-                prefill_query_heads *= parallel_config.tensor_parallel_size
+            prefill_query_heads = (
+                gathered_dcp_query_heads(
+                    num_heads,
+                    self.pcp_world_size,
+                    self.dcp_world_size,
+                    parallel_config.tensor_parallel_size,
+                )
+                if self.pcp_dcp_kv_gather
+                else num_heads
+            )
             padded_head_rows = max_tokens * round_up(
                 prefill_query_heads, self.prefill_padding
             )

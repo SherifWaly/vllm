@@ -318,6 +318,12 @@ class FlashAttnMLASparseFA4Backend(FlashInferMLASparseTRTLLMBackend):
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is None:
             return None
+        parallel = vllm_config.parallel_config
+        if (
+            parallel.prefill_context_parallel_size > 1
+            and parallel.decode_context_parallel_size > 1
+        ):
+            return f"{cls.get_name()} does not support combined PCP+DCP"
         if vllm_config.model_config is not None:
             hf_config = vllm_config.model_config.hf_text_config
             topk = getattr(hf_config, "index_topk", None)

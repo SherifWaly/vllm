@@ -1017,7 +1017,7 @@ def test_sparse_backend_decode_correctness(
         and tensor_parallel_size == 4
     ):
         monkeypatch.setattr(
-            "vllm.v1.attention.backends.mla.flashmla_sparse.split_prefill_chunks",
+            "vllm.v1.attention.backends.mla.sparse_utils.split_prefill_chunks",
             lambda rows, capacity: [(i, i + 1) for i in range(len(rows))],
         )
     if kv_cache_dtype not in backend_cls.supported_kv_cache_dtypes:

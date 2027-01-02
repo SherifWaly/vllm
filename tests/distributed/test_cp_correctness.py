@@ -14,8 +14,11 @@ from tests.models.utils import (
 )
 from tests.utils import multi_gpu_test
 from vllm import LLM, SamplingParams, TokensPrompt
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KernelConfig
+from vllm.config.cache import CacheDType
+from vllm.config.kernel import FlashInferSparseMLAKernel
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 
 from .test_context_parallel import _set_flashinfer_test_scales
 
@@ -26,7 +29,7 @@ _SM90 = pytest.mark.skipif(
 _SM100 = pytest.mark.skipif(
     not current_platform.is_cuda()
     or not current_platform.is_device_capability_family(100),
-    reason="Sparse FlashMLA PCP requires SM100",
+    reason="Sparse MLA context parallelism requires SM100",
 )
 _GLM53_SMALL = "inference-optimization/GLM-5.3-3.5B-A3.3B-small"
 
@@ -309,7 +312,16 @@ def test_lite_pcp_owner_and_cache(vllm_runner, monkeypatch):
     _compare(*outputs)
 
 
-def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: int):
+def _glm53_sparse_runner(
+    vllm_runner,
+    *,
+    tp_size: int,
+    pcp_size: int,
+    dcp_size: int,
+    attention_backend: str,
+    kv_cache_dtype: CacheDType,
+    flashinfer_kernel: FlashInferSparseMLAKernel,
+):
     # PCP expands the worker world by pcp_size. Keep TP=1 in the PCP leg so
     # both comparison legs use two GPUs.
     return vllm_runner(
@@ -322,8 +334,9 @@ def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: 
         decode_context_parallel_size=dcp_size,
         dcp_comm_backend="ag_rs",
         additional_config={"decode_backend": "stock"},
-        attention_config={"backend": "FLASHMLA_SPARSE"},
-        kv_cache_dtype="fp8_ds_mla",
+        attention_config={"backend": attention_backend},
+        kernel_config=KernelConfig(flashinfer_sparse_mla_kernel=flashinfer_kernel),
+        kv_cache_dtype=kv_cache_dtype,
         block_size=64,
         cp_kv_cache_interleave_size=1,
         max_num_batched_tokens=1024,
@@ -337,13 +350,41 @@ def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: 
 
 @_SM100
 @multi_gpu_test(num_gpus=2)
-def test_glm53_sparse_pcp_dcp(vllm_runner):
+@pytest.mark.parametrize(
+    "attention_backend,kv_cache_dtype,flashinfer_kernel",
+    [
+        pytest.param("FLASHMLA_SPARSE", "fp8_ds_mla", "auto", id="flashmla"),
+        pytest.param("FLASHINFER_MLA_SPARSE", "fp8_e4m3", "trtllm", id="trtllm"),
+        pytest.param(
+            "FLASHINFER_MLA_SPARSE",
+            "fp8_e4m3",
+            "prims_ts",
+            id="prims_ts",
+            marks=pytest.mark.skipif(
+                not has_flashinfer_prims_ts_sparse_mla(),
+                reason="needs FlashInfer's prims_ts sparse MLA kernel",
+            ),
+        ),
+    ],
+)
+def test_glm53_sparse_pcp_dcp(
+    vllm_runner,
+    attention_backend: str,
+    kv_cache_dtype: CacheDType,
+    flashinfer_kernel: FlashInferSparseMLAKernel,
+):
     """GLM-5.3 sparse MLA matches between TP2 and PCP2-DCP2."""
     single, batch, cold, hot = _natural_pcp_prompts(_GLM53_SMALL)
     outputs = []
     for tp_size, pcp_size, dcp_size in ((2, 1, 1), (1, 2, 2)):
         with _glm53_sparse_runner(
-            vllm_runner, tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size
+            vllm_runner,
+            tp_size=tp_size,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+            attention_backend=attention_backend,
+            kv_cache_dtype=kv_cache_dtype,
+            flashinfer_kernel=flashinfer_kernel,
         ) as runner:
             llm = runner.get_llm()
             results = _generate(llm, [single])

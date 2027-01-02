@@ -120,6 +120,8 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
         --enforce-eager
     ```
 
+    On Blackwell (SM100), the same command can use `--attention-backend FLASHINFER_MLA_SPARSE --kv-cache-dtype fp8_e4m3` instead.
+
 === "AMD ROCm"
 
     On ROCm, combined mode uses `ROCM_AITER_MLA_SPARSE` with plain `fp8` KV cache (`fp8_ds_mla` and `bfloat16` are not supported on this path) and still requires `--dcp-comm-backend ag_rs`:
@@ -139,7 +141,7 @@ Use combined mode on a supported sparse MLA model when you need faster long-prom
 
 !!! warning "Required overrides for GLM-5.2 in combined mode"
     - Always pass `--dcp-comm-backend ag_rs`. GLM-5.2 defaults to `a2a`, which startup rejects in combined PCP + DCP mode.
-    - Always set `--kv-cache-dtype` explicitly for your backend (`fp8_ds_mla` for CUDA `FLASHMLA_SPARSE`, `fp8` for ROCm `ROCM_AITER_MLA_SPARSE`). Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
+    - Always set `--kv-cache-dtype` explicitly for your backend: `fp8_ds_mla` for `FLASHMLA_SPARSE`, `fp8_e4m3` for `FLASHINFER_MLA_SPARSE`, or `fp8` for `ROCM_AITER_MLA_SPARSE`. Automatic dtype selection can pick an incompatible FP8 layout on newer NVIDIA GPUs.
 
 ### Parallelism groups
 
@@ -196,7 +198,7 @@ Support depends on the combination of model architecture, attention backend, har
 | Model family | PCP | DCP | Combined PCP + DCP | Notes |
 | --- | --- | --- | --- | --- |
 | **Dense MLA** (e.g., DeepSeek-R1) | Supported | Supported | Not supported | Run PCP or DCP separately. |
-| **Sparse MLA** (e.g., DeepSeek-V3.2, GLM-5.2) | Supported | Supported | Supported | Combined mode requires `--dcp-comm-backend ag_rs` and the backend's supported FP8 KV dtype. |
+| **Sparse MLA** (e.g., DeepSeek-V3.2, GLM-5.2) | Supported | Supported | Supported | Combined mode requires `--dcp-comm-backend ag_rs` and a KV cache dtype supported by the backend. |
 | **Mistral Large 4** | Supported (text) | Supported | Supported (text) | Multimodal inputs carry separate PCP restrictions. |
 | **DeepSeek-V4.1** | Limited | Limited | Not supported | PCP requires `DCP = 1`; see [Prefill context parallelism (PCP)](#prefill-context-parallelism-pcp) for constraints. |
 | **GQA / MQA** (e.g., Llama, Qwen3) | Not supported | Supported | Not supported | Requires `TP > num_kv_heads` with divisible head counts. |
@@ -231,7 +233,7 @@ Unless noted otherwise, constraints in the **PCP** column also apply to combined
     - **`FLASH_ATTN_DIFFKV`**: DCP for models with unequal Q/K and V head dimensions (FlashAttention 3 or 4).
     - **`FLASHMLA` / `FLASHINFER_MLA` / `ROCM_AITER_MLA`**: Dense MLA supports PCP or DCP separately. `FLASHINFER_MLA` DCP requires `--cp-kv-cache-interleave-size 1`.
     - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`.
-    - **`FLASHINFER_MLA_SPARSE`**: DCP on Blackwell (SM100); does not support combined PCP + DCP.
+    - **`FLASHINFER_MLA_SPARSE`**: Combined PCP + DCP on Blackwell (SM100) with BF16 or per-tensor FP8 KV cache (`--kv-cache-dtype fp8_e4m3`). `nvfp4_ds_mla` requires the FlashInfer `prims_ts` kernel. `fp8_ds_mla` is not supported.
     - **`ROCM_AITER_MLA_SPARSE`**: Combined PCP + DCP on ROCm with plain `--kv-cache-dtype fp8` (`fp8_ds_mla` and `bfloat16` are not supported).
 
 ## Verification and troubleshooting
@@ -247,7 +249,7 @@ Before benchmarking throughput or latency, validate the deployment against a `PC
 | `TP` must be divisible by `DCP` | With `PCP = 1`, set `--decode-context-parallel-size` to a divisor of `--tensor-parallel-size`. |
 | `DCP` exceeds the supported maximum | For GQA/MQA models, reduce `--decode-context-parallel-size` to at most `TP / num_kv_heads` and confirm `(num_query_heads / num_kv_heads)` is divisible by `DCP`. |
 | PCP requires an MLA model | Omit `--prefill-context-parallel-size` (or set it to `1`). For GQA/MQA models, use DCP to increase KV cache capacity. |
-| Combined PCP + DCP rejected (sparse MLA or `ag_rs` required) | Confirm the model uses a supported sparse MLA architecture, pass `--dcp-comm-backend ag_rs`, and set `--kv-cache-dtype` to `fp8_ds_mla` (CUDA) or `fp8` (ROCm). Dense MLA models must run PCP or DCP separately. |
+| Combined PCP + DCP rejected (sparse MLA or `ag_rs` required) | Confirm the model uses a supported sparse MLA architecture, pass `--dcp-comm-backend ag_rs`, and choose a compatible `--kv-cache-dtype` for the selected backend. Dense MLA models must run PCP or DCP separately. |
 | Selected attention backend does not support DCP | Pick a DCP-capable `--attention-backend` for your GPU and KV cache dtype, or set `--decode-context-parallel-size 1`. |
 | CUDA graph capture rejected with PCP | Start with `--enforce-eager`. Where your model and backend support decode graphs, use `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE`. |
 | Changing `--dcp-kv-cache-interleave-size` has no effect | Replace it with `--cp-kv-cache-interleave-size`. In disaggregated serving, verify the resolved interleave size on both peers. |

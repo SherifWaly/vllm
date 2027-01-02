@@ -8,6 +8,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from vllm.config import (
+    DeviceConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
+from vllm.config.cache import CacheDType
+from vllm.platforms.interface import DeviceCapability
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.mla import flashinfer_mla_sparse as fi
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     _DEFAULT_WORKSPACE_BUFFER_SIZE,
@@ -80,56 +89,69 @@ def test_dcp_size_is_capped_at_one_launch():
     assert above_limit == at_limit
 
 
-def test_combined_pcp_dcp_rejects_flashinfer_sparse():
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=4,
-            decode_context_parallel_size=4,
-        ),
-        model_config=None,
-    )
-    with patch("vllm.config.get_current_vllm_config", return_value=config):
-        reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
-            head_size=576,
-            dtype=torch.bfloat16,
-            kv_cache_dtype="fp8",
-            block_size=64,
-            use_mla=True,
-            has_sink=False,
-            use_sparse=True,
-            use_mm_prefix=False,
-            device_capability=SimpleNamespace(major=10),
-        )
-
-    assert reason is not None
-    assert "use FLASHMLA_SPARSE" in reason
-
-
-@pytest.mark.parametrize("pcp_size,dcp_size", [(4, 1), (1, 4)])
-def test_single_context_parallel_mode_allows_flashinfer_sparse(
-    pcp_size: int, dcp_size: int
-):
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
+def _sparse_backend_rejection(
+    backend: type[AttentionBackend],
+    pcp_size: int,
+    dcp_size: int,
+    kv_cache_dtype: CacheDType,
+) -> str | None:
+    tp_size = dcp_size if pcp_size == 1 else max(1, dcp_size // pcp_size)
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp_size,
             prefill_context_parallel_size=pcp_size,
             decode_context_parallel_size=dcp_size,
+            dcp_comm_backend="ag_rs",
+            distributed_executor_backend="mp",
         ),
-        model_config=None,
     )
-    with patch("vllm.config.get_current_vllm_config", return_value=config):
-        reason = FlashInferMLASparseTRTLLMBackend.supports_combination(
+    with set_current_vllm_config(config):
+        return backend.supports_combination(
             head_size=576,
             dtype=torch.bfloat16,
-            kv_cache_dtype="fp8",
+            kv_cache_dtype=kv_cache_dtype,
             block_size=64,
             use_mla=True,
             has_sink=False,
             use_sparse=True,
             use_mm_prefix=False,
-            device_capability=SimpleNamespace(major=10),
+            device_capability=DeviceCapability(10, 0),
         )
 
-    assert reason is None
+
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,kv_cache_dtype",
+    [(4, 1, "fp8"), (1, 4, "fp8"), (2, 2, "bfloat16"), (2, 4, "fp8_e4m3")],
+)
+def test_context_parallel_modes_allow_flashinfer_sparse(
+    pcp_size: int, dcp_size: int, kv_cache_dtype: CacheDType
+):
+    assert (
+        _sparse_backend_rejection(
+            FlashInferMLASparseTRTLLMBackend, pcp_size, dcp_size, kv_cache_dtype
+        )
+        is None
+    )
+
+
+def test_combined_pcp_dcp_flashinfer_sparse_rejects_fp8_ds_mla():
+    reason = _sparse_backend_rejection(
+        FlashInferMLASparseTRTLLMBackend, 2, 2, "fp8_ds_mla"
+    )
+    assert reason is not None and "fp8_ds_mla" in reason
+
+
+def test_combined_pcp_dcp_stays_unsupported_by_fa4(monkeypatch):
+    fa4 = pytest.importorskip(
+        "vllm.v1.attention.backends.mla.flashattn_mla_sparse", exc_type=ImportError
+    )
+    monkeypatch.setattr("vllm.utils.flashinfer.has_flashinfer", lambda: True)
+    monkeypatch.setattr(fa4, "_fa4_cute_mla_available", lambda: None)
+    reason = _sparse_backend_rejection(
+        fa4.FlashAttnMLASparseFA4Backend, 2, 2, "bfloat16"
+    )
+    assert reason is not None and "combined PCP+DCP" in reason
 
 
 def test_default_constant_matches_envs_default(monkeypatch):
